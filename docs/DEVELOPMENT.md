@@ -205,72 +205,7 @@ emacs --batch -Q -L . -L tests -l tests/gp-api-drift-test.el \
 
 ## Key bindings
 
-In the PR **detail** buffer (read-only actions lowercase; state-changing
-actions uppercase; buttons are clickable):
-
-| Key | Action |
-|---|---|
-| `RET` | Open the changed file / show the commit / jump to comment line / fold |
-| `TAB` | Fold or unfold the section at point |
-| `b` | Back to the PR list |
-| `o` | Autostash & checkout the PR branch, then open the repo |
-| `d` | Show the branch diff in Magit (no checkout) |
-| `x` | Menu of PR actions (`gp-pr-actions`, user-extensible; each also gets a button and its own key) |
-| `$` | PR action: autostash & checkout the PR branch, then open a plain shell there in the terminal (`gp-helm-terminal-backend`) |
-| `z` | PR action: autostash & checkout the PR branch, then start a Stealth session there with the PR's repo, number, branch and folder drafted, unsent (`gp-stealth`) |
-| `v` | Show just the commit at point in Magit (single-commit revision buffer) |
-| `w` | View the PR in the browser |
-| `i` | Overlay this PR's inline comments onto its local files |
-| `e` | Edit your own comment at point |
-| `g` | Refresh (non-blocking) |
-| `D` | Convert to draft / mark ready (your own PRs) |
-| `s` `T` `m` `l` | Pipeline: stop · trigger/run-manual · toggle mark · step log |
-| `P` | Re-run the finished pipeline step at point (GitHub Actions only) |
-
-Comment actions that **write** to the PR sit on capital letters, so a stray
-lowercase keypress while reading can't mutate anything:
-
-| Key | Action |
-|---|---|
-| `R` | Reply to the comment at point |
-| `X` | Resolve / reopen the comment at point |
-| `K` | Delete the comment at point (see below) |
-| `V` | Add / remove reviewers on this PR |
-| `N` | Edit this PR's title (minibuffer; empty aborts) |
-| `E` | Edit this PR's description (opens a compose buffer; empty clears it) |
-| `C` | Add a general (non-inline) comment on the PR |
-| `+` | Toggle your 👍 on the comment at point (GitHub; hidden on Bitbucket) |
-| `!` | Pick any reaction for the comment at point (GitHub) |
-
-`K` offers itself on your own comments always. Deleting *other* people's
-comments needs elevated repository permissions that the APIs don't advertise,
-so it is opt-in via `gp-comment-delete-others` — nil (default), `t`, or a list
-of backend symbols:
-
-```elisp
-(setq gp-comment-delete-others '(bitbucket))
-```
-
-Where it doesn't apply, the delete action stays hidden rather than failing on
-click. Editing is always own-only regardless: no API lets you rewrite someone
-else's text.
-
-On an inline comment **overlay** (in a checked-out file), under the `C-c B`
-prefix so they don't collide with the file's own bindings:
-
-| Key | Action |
-|---|---|
-| `C-c B R` | Reply to the comment at point |
-| `C-c B X` | Resolve it (round-trips to the PR) |
-| `C-c B k` | Reopen a resolved comment |
-| `C-c B K` | Delete the comment at point |
-| `C-c B n` | New inline comment on the line at point |
-| `C-c B TAB` | Minimise / expand this comment |
-| `C-c B g` | Refetch and redraw overlays |
-| `C-c B ]` `C-c B [` | Next / previous commented line |
-
-In the Markdown compose buffer: `C-c C-c` post · `C-c C-p` preview ·
-`C-c C-k` cancel.
+The user-facing key reference lives in [keys.md](keys.md).
 
 ## Picking reviewers
 
