@@ -1100,3 +1100,56 @@ Guessing would put an open PR under a \"Merged today\" heading."
     ;; the control: the same PR merged with a readable time is kept
     (should (gp-helm--merged-recently
              `(((id . 4) (state . "MERGED") (updated_on . ,fresh))) 24))))
+
+;;;; Window layout ---------------------------------------------------------
+
+(defvar helm-display-function)
+
+(defun gp-helm-test--session-display (full-frame-setting one-window)
+  "Return (FULL-FRAME . DISPLAY-FUNCTION) `helm' sees from `gp-helm--session'.
+FULL-FRAME-SETTING is `gp-helm-full-frame'; ONE-WINDOW fakes whether
+the frame is split."
+  (let ((gp-helm-full-frame full-frame-setting)
+        (seen nil))
+    (cl-letf (((symbol-function 'one-window-p) (lambda (&rest _) one-window))
+              ((symbol-function 'helm)
+               (lambda (&rest args)
+                 (setq seen (cons (plist-get args :full-frame)
+                                  (and (boundp 'helm-display-function)
+                                       helm-display-function))))))
+      (gp-helm--session :sources nil :buffer "*gp-test*"))
+    seen))
+
+(ert-deftest gp-test-helm-keeps-a-split-layout-on-screen ()
+  "With the default, a split frame keeps its windows: the list opens in
+the selected window instead of full-frame (which hides every other one)."
+  (let ((seen (gp-helm-test--session-display 'unless-split nil)))
+    (should-not (car seen))
+    (should (eq (cdr seen) #'gp-helm--display-in-selected-window))))
+
+(ert-deftest gp-test-helm-uses-the-full-frame-when-not-split ()
+  "A single-window frame has no layout to lose, so the list gets it all."
+  (should (car (gp-helm-test--session-display 'unless-split t))))
+
+(ert-deftest gp-test-helm-full-frame-t-and-nil-are-absolute ()
+  "t and nil ignore the split state."
+  (should (car (gp-helm-test--session-display t nil)))
+  (should-not (car (gp-helm-test--session-display nil t))))
+
+(ert-deftest gp-test-helm-display-replaces-only-the-selected-window ()
+  "The list takes over the selected tile: no window is added or removed,
+and every other window keeps its buffer."
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((left (selected-window))
+           (right (split-window-right))
+           (other-buf (window-buffer right))
+           (buf (get-buffer-create "*gp-test-tile*")))
+      (unwind-protect
+          (progn
+            (should (eq (gp-helm--display-in-selected-window buf) left))
+            (should (= 2 (length (window-list))))
+            (should (eq (window-buffer left) buf))
+            (should (eq (window-buffer right) other-buf))
+            (should (eq (selected-window) left)))
+        (kill-buffer buf)))))

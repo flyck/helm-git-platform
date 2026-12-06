@@ -44,6 +44,8 @@
 (declare-function gp-watch--pr-for "gp-watch")
 (declare-function gp-local-find-checkout "gp-local")
 (defvar helm-map)
+(defvar helm-display-function)
+(declare-function helm-log-run-hook "helm-core")
 (defvar helm-alive-p)
 (defvar helm-pattern)
 
@@ -186,11 +188,55 @@ face, which is why this does not use `gp-helm--pad' (one face for all)."
   (let ((s (truncate-string-to-width (or s "") width nil ?\s "…")))
     (if face (propertize s 'face face) s)))
 
-(defcustom gp-helm-full-frame t
-  "When non-nil, `gp-helm' uses the whole frame.
-This gives the list maximum vertical space and the widest
-possible title column."
-  :type 'boolean :group 'bitbucket)
+(defcustom gp-helm-full-frame 'unless-split
+  "Whether the gp Helm sessions (`gp-helm' and friends) take the whole frame.
+
+t           always full-frame: maximum room for the list, but every
+            other window is hidden while the session is open.
+`unless-split' full-frame only when the frame shows a single window;
+            when it is split, the list replaces just the selected
+            window and the other windows stay as they are.
+nil         never full-frame; always the selected window.
+
+Either way Helm restores the window layout when the session ends, and
+a PR picked from the list opens in the window the list was started from
+-- so `b' in a detail view goes back to the list within that window."
+  :type '(choice (const :tag "Always" t)
+                 (const :tag "Only when the frame is not split" unless-split)
+                 (const :tag "Never" nil))
+  :group 'bitbucket)
+
+(defun gp-helm--full-frame-p ()
+  "Return non-nil when a gp Helm session should take the whole frame.
+Resolves `gp-helm-full-frame' against the selected frame."
+  (pcase gp-helm-full-frame
+    ('unless-split (one-window-p t))
+    (v (and v t))))
+
+(defun gp-helm--display-in-selected-window (buffer &optional _resume)
+  "Show Helm BUFFER in the selected window, leaving every other one alone.
+A `helm-display-function' that, unlike Helm's default with
+`helm-always-two-windows', never deletes or splits windows."
+  (let ((window (display-buffer
+                 buffer '((display-buffer-same-window
+                           display-buffer-pop-up-window)
+                          (inhibit-same-window . nil)))))
+    (when (window-live-p window)
+      (select-window window))
+    (when (fboundp 'helm-log-run-hook)
+      (helm-log-run-hook "gp-helm--display-in-selected-window"
+                         'helm-window-configuration-hook))
+    window))
+
+(defun gp-helm--session (&rest args)
+  "Run `helm' with ARGS, displayed as `gp-helm-full-frame' asks.
+Full-frame goes through Helm's own `:full-frame'; otherwise the list
+replaces the selected window only and leaves the layout alone."
+  (let ((full (gp-helm--full-frame-p)))
+    (if full
+        (apply #'helm :full-frame t args)
+      (let ((helm-display-function #'gp-helm--display-in-selected-window))
+        (apply #'helm :full-frame nil args)))))
 
 (defcustom gp-helm-show-avatars nil
   "When non-nil and on a graphical display, show author avatars in the list.
@@ -652,7 +698,7 @@ the file, then overlays its inline comments."
     (unless cands
       (user-error "No changed files found for PR #%s (empty diff?)"
                   (alist-get 'id pr)))
-    (helm :sources
+    (gp-helm--session :sources
           (helm-build-sync-source
               (format "Changed files · PR #%s   (C-c C-b back · C-c g reload)"
                       (alist-get 'id pr))
@@ -681,7 +727,7 @@ jump to it in the checkout, or open the detail buffer."
          (cands (gp-helm--comment-candidates comments)))
     (unless cands
       (user-error "PR #%s has no comments yet" (alist-get 'id pr)))
-    (helm :sources
+    (gp-helm--session :sources
           (helm-build-sync-source
               (format "Comments · PR #%s   (C-c C-b back · C-c g reload)"
                       (alist-get 'id pr))
@@ -1271,10 +1317,9 @@ INPUT pre-fills the search pattern, e.g. the `label:NAME' token
           (run-with-idle-timer
            0.1 nil
            (lambda () (gp-helm--scan-reviewing-async uuid states)))))
-      (helm :sources sources
+      (gp-helm--session :sources sources
             :truncate-lines t
             :buffer gp-helm-buffer
-            :full-frame gp-helm-full-frame
             :input (or input "")
             ;; Preselecting on top of a pre-filled pattern would fight it.
             :preselect (unless input
@@ -1450,7 +1495,7 @@ for those)."
                 (gp-cache-put (list 'others uuid) final)
                 (gp-helm--scan-review-tallies-async final))
               (gp-helm--refresh-if-alive)))))))
-    (helm :sources
+    (gp-helm--session :sources
           (helm-build-sync-source "Open PRs (others)"
             :candidates #'gp-helm--others-candidates
             :volatile t
@@ -1464,7 +1509,6 @@ for those)."
                           (format " (%d)" (length gp-helm--others-cache))
                         " (…)"))))
           :truncate-lines t
-          :full-frame gp-helm-full-frame
           :buffer (gp-helm--buffer "open"))))
 
 ;;;###autoload
@@ -1483,7 +1527,7 @@ window rather than full-frame -- handy from the mode-line count."
          (gp-helm-full-frame nil))
     (unless prs
       (user-error "No open pull requests in %s" full-name))
-    (helm :sources
+    (gp-helm--session :sources
           (helm-build-sync-source (format "Open PRs · %s" full-name)
             :candidates (gp-helm--pr-candidates prs)
             :action (gp-helm--pr-actions)
@@ -1508,7 +1552,7 @@ Uses the cached per-repo open-PR list and filters it client-side."
          (gp-helm-full-frame nil))
     (unless matches
       (user-error "No open pull requests in %s on branch %s" full-name branch))
-    (helm :sources
+    (gp-helm--session :sources
           (helm-build-sync-source (format "Open PRs · %s · %s" full-name branch)
             :candidates (gp-helm--pr-candidates matches)
             :action (gp-helm--pr-actions)
