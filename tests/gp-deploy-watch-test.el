@@ -321,28 +321,110 @@ must not be read as \"the build vanished\"."
 (ert-deftest gp-test-dw-fires-via-the-deploy-script-when-configured ()
   "A configured script is the only route that advances THIS build's gate.
 
-Spawning the script is not the same as it having succeeded: the watcher
-must stay `firing' until the script's real exit status comes back
-through the ON-EXIT callback, not flip to `done' the moment the process
-is merely started."
+Spawning the script, or even its clean exit, only means the step was
+TRIGGERED: the watcher must stay active (`deploying') and silent until
+the job itself has finished, and only then land on `done'."
   (gp-dw-test--with-clean-registry
     (let ((w (gp-dw-test--arm))
           (script-run nil)
-          (on-exit nil))
+          (on-exit nil)
+          (notes nil))
       (cl-letf (((symbol-function 'gp-pipeline--deploy-run)
                  (lambda (_full-name _branch _pipeline _step _pr callback)
                    (setq script-run t on-exit callback)))
                 ((symbol-function 'gp-pipeline-run-manual-step)
                  (lambda (&rest _) (error "must not re-trigger with a script set")))
-                ((symbol-function 'gp-deploy-watch--notify) #'ignore))
+                ((symbol-function 'gp-notify)
+                 (lambda (title &rest _) (push title notes))))
         (let ((gp-pipeline-deploy-script '("/bin/true")))
-          (gp-deploy-watch--fire w gp-dw-test--running-pipeline
-                                 (gp-dw-test--gate "deploy-dev"))))
-      (should script-run)
-      ;; spawning the process does not by itself mean the deploy succeeded
-      (should-not (eq (gp-deploy-watch-state w) 'done))
-      (funcall on-exit t)
-      (should (eq (gp-deploy-watch-state w) 'done)))))
+          (gp-deploy-watch--consider
+           w (gp-dw-test--data gp-dw-test--running-pipeline
+                               (list (gp-dw-test--gate "deploy-dev"))))
+          (should script-run)
+          (should-not (eq (gp-deploy-watch-state w) 'done))
+          (funcall on-exit t)
+          ;; triggered is not deployed: still active, nothing notified
+          (should (eq (gp-deploy-watch-state w) 'deploying))
+          (should-not notes)
+          (gp-deploy-watch--consider
+           w (gp-dw-test--data gp-dw-test--running-pipeline
+                               (list (gp-dw-test--step
+                                      "deploy-dev" '(state (name . "IN_PROGRESS"))))))
+          (should (eq (gp-deploy-watch-state w) 'deploying))
+          (should-not notes)
+          (gp-deploy-watch--consider
+           w (gp-dw-test--data
+              gp-dw-test--running-pipeline
+              (list (gp-dw-test--step
+                     "deploy-dev"
+                     '(state (name . "COMPLETED") (result (name . "SUCCESSFUL"))))))))
+        (should (eq (gp-deploy-watch-state w) 'done))
+        (should (equal notes '("🟢 Deployed: deploy-dev")))))))
+
+(ert-deftest gp-test-dw-failed-deploy-job-notifies-red ()
+  "A job that was triggered fine but then FAILED is a failed deployment,
+reported as such -- not as a blocked gate."
+  (gp-dw-test--with-clean-registry
+    (let ((w (gp-dw-test--arm))
+          (notes nil))
+      (cl-letf (((symbol-function 'gp-pipeline--deploy-run)
+                 (lambda (_full-name _branch _pipeline _step _pr callback)
+                   (funcall callback t)))
+                ((symbol-function 'gp-notify)
+                 (lambda (title &rest _) (push title notes))))
+        (let ((gp-pipeline-deploy-script '("/bin/true")))
+          (gp-deploy-watch--consider
+           w (gp-dw-test--data gp-dw-test--running-pipeline
+                               (list (gp-dw-test--gate "deploy-dev"))))
+          (gp-deploy-watch--consider
+           w (gp-dw-test--data
+              gp-dw-test--running-pipeline
+              (list (gp-dw-test--step
+                     "deploy-dev"
+                     '(state (name . "COMPLETED") (result (name . "FAILED"))))))))
+        (should (eq (gp-deploy-watch-state w) 'failed))
+        (should (string-match-p "failed on build 728" (gp-deploy-watch-detail w)))
+        (should (equal notes '("🔴 Deploy failed: deploy-dev")))))))
+
+(ert-deftest gp-test-dw-redeploy-waits-for-the-new-run-of-the-step ()
+  "A redeployed step was already COMPLETED when triggered; that old
+result must not be read as the new job's.  Only a re-run (new step id)
+concludes it."
+  (gp-dw-test--with-clean-registry
+    (let* ((old '((uuid . "{s1}") (state (name . "COMPLETED")
+                                         (result (name . "SUCCESSFUL")))))
+           (w (gp-deploy-watch-track
+               "acme/web" "main" gp-dw-test--running-pipeline
+               (apply #'gp-dw-test--step "deploy-live" old)
+               nil)))
+      (cl-letf (((symbol-function 'gp-deploy-watch--notify) #'ignore))
+        (gp-deploy-watch--consider
+         w (gp-dw-test--data gp-dw-test--running-pipeline
+                             (list (apply #'gp-dw-test--step "deploy-live" old))))
+        (should (eq (gp-deploy-watch-state w) 'deploying))
+        (gp-deploy-watch--consider
+         w (gp-dw-test--data
+            gp-dw-test--running-pipeline
+            (list (gp-dw-test--step "deploy-live" '(uuid . "{s2}")
+                                    '(state (name . "COMPLETED")
+                                            (result (name . "SUCCESSFUL")))))))
+        (should (eq (gp-deploy-watch-state w) 'done))))))
+
+(ert-deftest gp-test-dw-track-follows-a-step-triggered-by-hand ()
+  "`T' hands its triggered step to `gp-deploy-watch-track', which follows
+the pipeline's own branch (the merge build runs on main, not on the PR
+branch) and reuses an active watcher instead of reporting twice."
+  (gp-dw-test--with-clean-registry
+    (let* ((pipeline '((build_number . 123) (uuid . "{p123}")
+                       (target (ref_name . "main") (commit (hash . "m1")))
+                       (state (name . "IN_PROGRESS"))))
+           (w (gp-deploy-watch-track "acme/web" "feature/widget" pipeline
+                                     (gp-dw-test--gate "deploy-dev") nil)))
+      (should (eq (gp-deploy-watch-state w) 'deploying))
+      (should (equal (gp-deploy-watch-branch w) "main"))
+      (should (equal (gp-deploy-watch-commit w) "m1"))
+      (should (eq w (gp-deploy-watch-track "acme/web" "feature/widget" pipeline
+                                           (gp-dw-test--gate "deploy-dev") nil))))))
 
 (ert-deftest gp-test-dw-deploy-script-failure-is-recorded-not-a-success ()
   "A script that runs but exits non-zero (a guardrail refusing a
@@ -362,6 +444,80 @@ otherwise."
       (should-not (eq (gp-deploy-watch-state w) 'failed))
       (funcall on-exit nil)
       (should (eq (gp-deploy-watch-state w) 'failed)))))
+
+(ert-deftest gp-test-dw-failed-gate-script-presses-the-gate-again ()
+  "The deploy script can refuse an earlier gate the API already reports
+open (\"No runnable manual step found\" while the build page catches
+up).  That press did not happen, so the gate must not stay counted as
+pressed: the next poll presses it again, and the watcher keeps
+following the same run, which the script advances in place."
+  (gp-dw-test--with-clean-registry
+    (let ((w (gp-dw-test--arm "deploy-live"))
+          (presses nil)
+          (data (gp-dw-test--data gp-dw-test--running-pipeline
+                                  (list (gp-dw-test--gate "deploy-dev")
+                                        (gp-dw-test--unreached-gate "deploy-live")))))
+      (cl-letf (((symbol-function 'gp-pipeline--deploy-run)
+                 (lambda (_full-name _branch _pipeline step _pr callback)
+                   (push (cons (alist-get 'name step) callback) presses)))
+                ((symbol-function 'gp-deploy-watch--notify) #'ignore))
+        (let ((gp-pipeline-deploy-script '("/bin/false")))
+          (gp-deploy-watch--consider w data)
+          (should (= 1 (length presses)))
+          (should (equal (gp-deploy-watch-pipeline-id w) "{p728}"))
+          ;; a poll while the script still runs must not press twice
+          (gp-deploy-watch--consider w data)
+          (should (= 1 (length presses)))
+          ;; the script fails: the gate is free to be pressed again
+          (funcall (cdar presses) nil)
+          (should (eq (gp-deploy-watch-state w) 'waiting))
+          (gp-deploy-watch--consider w data)
+          (should (= 2 (length presses)))
+          (should (equal (caar presses) "deploy-dev")))))))
+
+(ert-deftest gp-test-dw-gives-up-after-repeated-gate-script-failures ()
+  "A gate the script keeps refusing must not be pressed forever: after
+`gp-deploy-watch-gate-attempts' failures the watcher fails."
+  (gp-dw-test--with-clean-registry
+    (let ((w (gp-dw-test--arm "deploy-live"))
+          (presses 0)
+          (gp-deploy-watch-gate-attempts 2)
+          (data (gp-dw-test--data gp-dw-test--running-pipeline
+                                  (list (gp-dw-test--gate "deploy-dev")
+                                        (gp-dw-test--unreached-gate "deploy-live")))))
+      (cl-letf (((symbol-function 'gp-pipeline--deploy-run)
+                 (lambda (_full-name _branch _pipeline _step _pr callback)
+                   (cl-incf presses)
+                   (funcall callback nil)))
+                ((symbol-function 'gp-deploy-watch--notify) #'ignore))
+        (let ((gp-pipeline-deploy-script '("/bin/false")))
+          (gp-deploy-watch--consider w data)
+          (should (eq (gp-deploy-watch-state w) 'waiting))
+          (gp-deploy-watch--consider w data)
+          (should (eq (gp-deploy-watch-state w) 'failed))
+          (should (string-match-p "failed 2 times" (gp-deploy-watch-detail w)))
+          ;; a late poll after giving up presses nothing
+          (gp-deploy-watch--consider w data)
+          (should (= 2 presses)))))))
+
+(ert-deftest gp-test-dw-gate-script-success-is-pressed-once ()
+  "A gate whose script succeeded still reads open for a moment; it must
+not be pressed a second time."
+  (gp-dw-test--with-clean-registry
+    (let ((w (gp-dw-test--arm "deploy-live"))
+          (presses 0)
+          (data (gp-dw-test--data gp-dw-test--running-pipeline
+                                  (list (gp-dw-test--gate "deploy-dev")
+                                        (gp-dw-test--unreached-gate "deploy-live")))))
+      (cl-letf (((symbol-function 'gp-pipeline--deploy-run)
+                 (lambda (_full-name _branch _pipeline _step _pr callback)
+                   (cl-incf presses)
+                   (funcall callback t))))
+        (let ((gp-pipeline-deploy-script '("/bin/true")))
+          (gp-deploy-watch--consider w data)
+          (gp-deploy-watch--consider w data)
+          (should (= 1 presses))
+          (should (eq (gp-deploy-watch-state w) 'waiting)))))))
 
 (ert-deftest gp-test-dw-falls-back-to-the-api-without-a-script ()
   "With no script it uses the backend's manual-step API -- and says that

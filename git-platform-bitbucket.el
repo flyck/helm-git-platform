@@ -244,6 +244,8 @@
   (bitbucket-pipeline-number pipeline))
 (cl-defmethod gp--pipeline-commit ((_ git-platform-bitbucket) pipeline)
   (bitbucket-pipeline-commit pipeline))
+(cl-defmethod gp--pipeline-branch ((_ git-platform-bitbucket) pipeline)
+  (bitbucket-pipeline-branch pipeline))
 (cl-defmethod gp--commit-message ((_ git-platform-bitbucket) full-name hash)
   (bitbucket-commit-message full-name hash))
 (cl-defmethod gp--commit-message-async ((_ git-platform-bitbucket) full-name hash callback)

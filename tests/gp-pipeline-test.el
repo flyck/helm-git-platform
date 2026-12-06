@@ -436,6 +436,25 @@ first manual run, not a fresh pipeline trigger or the browser."
       (should deploy-args)
       (should (equal (nth 3 deploy-args) gp-test--redeployed-step)))))
 
+(ert-deftest gp-test-pipeline-deploy-outcome-reporter ()
+  "A clean trigger hands the job to the deploy watcher (which notifies on
+the job's result) and raises no notification itself; a failed trigger
+notifies red straight away."
+  (let ((notes nil) (tracked nil)
+        (gp-pipeline-deploy-notify t))
+    (cl-letf (((symbol-function 'gp-notify)
+               (lambda (title _body &optional urgent) (push (cons title urgent) notes)))
+              ((symbol-function 'gp-deploy-watch-track)
+               (lambda (&rest args) (setq tracked args))))
+      (let ((report (gp-pipeline--deploy-outcome-reporter
+                     "acme/web" "main" gp-test--deploy-pipeline
+                     gp-test--redeployed-step nil)))
+        (funcall report t)
+        (should (equal (nth 3 tracked) gp-test--redeployed-step))
+        (should-not notes)
+        (funcall report nil)
+        (should (equal notes '(("🔴 Deploy trigger failed: Deploy to LIVE" . t))))))))
+
 (ert-deftest gp-test-pipeline-redeploy-declines-without-confirmation ()
   "Answering no to the confirmation prompt runs nothing."
   (let* ((native-comp-enable-subr-trampolines nil) ; no trampoline build to stub a primitive

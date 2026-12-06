@@ -788,6 +788,66 @@ The shared mock answers every reviewThreads query with no threads."
                        '("/repositories/acme/web-frontend/pullrequests/180/merge")))
         (should (eq (alist-get 'close_source_branch (nth 3 (car merges))) t))))))
 
+(defvar gp-e2e--merged nil
+  "Non-nil once the merge override below has been POSTed to.")
+
+(defun gp-e2e--bb-merge-overrides (merge-commit)
+  "Overrides answering #180 as open until merged, then with MERGE-COMMIT."
+  `(("/pullrequests/180/merge\\'"
+     . ,(lambda (&rest _) (setq gp-e2e--merged t) '((state . "MERGED"))))
+    ("/pullrequests/180\\'"
+     . ,(lambda (&rest _)
+          (if gp-e2e--merged
+              (gp-e2e--bb-full-pr '(state . "MERGED")
+                                  `(merge_commit (hash . ,merge-commit)))
+            (gp-e2e--bb-full-pr))))))
+
+(ert-deftest gp-e2e-detail-merge-and-deploy/bitbucket ()
+  "`C-c M' merges, then arms the picked step on the merge build: the
+destination branch at the merge commit, read back after the merge."
+  (let* ((gp-e2e--merged nil)
+         (bitbucket-mock-overrides (gp-e2e--bb-merge-overrides "m3rg3"))
+         (prompts nil)
+         (armed nil))
+    (bitbucket-mock-with-service
+      (gp-e2e--with-env
+        (gp-e2e--open (gp-e2e--bb-pr))
+        (cl-letf (((symbol-function 'yes-or-no-p)
+                   (lambda (p) (push p prompts) t))
+                  ((symbol-function 'completing-read)
+                   (lambda (&rest _) "Deploy to LIVE"))
+                  ((symbol-function 'gp-deploy-watch-arm)
+                   (lambda (&rest args) (setq armed args))))
+          (gp-e2e--key "C-c M"))
+        (should (gp-e2e--bb-calls "POST" "/merge\\'"))
+        (should (string-match-p "then run \"Deploy to LIVE\"" (car prompts)))
+        (should (equal (seq-take armed 4)
+                       (list "acme/web-frontend"
+                             (gp-pr-destination-branch (gp-e2e--bb-pr))
+                             "m3rg3" "Deploy to LIVE")))))))
+
+(ert-deftest gp-e2e-detail-merge-and-deploy-refuses-without-merge-commit/bitbucket ()
+  "Without the merge commit the watcher could fire an OLDER build's gate,
+so nothing is armed and a red notification says so; the merge stands."
+  (let* ((gp-e2e--merged nil)
+         (bitbucket-mock-overrides (gp-e2e--bb-merge-overrides nil))
+         (notes nil)
+         (armed nil))
+    (bitbucket-mock-with-service
+      (gp-e2e--with-env
+        (gp-e2e--open (gp-e2e--bb-pr))
+        (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                  ((symbol-function 'completing-read)
+                   (lambda (&rest _) "Deploy to LIVE"))
+                  ((symbol-function 'gp-notify)
+                   (lambda (title &rest _) (push title notes)))
+                  ((symbol-function 'gp-deploy-watch-arm)
+                   (lambda (&rest args) (setq armed args))))
+          (gp-e2e--key "C-c M"))
+        (should (gp-e2e--bb-calls "POST" "/merge\\'"))
+        (should-not armed)
+        (should (equal notes '("🔴 Deploy not started: Deploy to LIVE")))))))
+
 (ert-deftest gp-e2e-detail-merge/github ()
   "`M' merges through GitHub's merge endpoint after confirmation."
   (github-mock-with-service

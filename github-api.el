@@ -1991,6 +1991,10 @@ command markers are recognised.  Actions has no per-command echo."
   "Return PIPELINE (workflow run)'s target commit hash, or nil."
   (alist-get 'head_sha pipeline))
 
+(defun github-pipeline-branch (pipeline)
+  "Return the branch PIPELINE (workflow run) ran on, or nil."
+  (alist-get 'head_branch pipeline))
+
 (defun github-pipeline-state (pipeline)
   "Return PIPELINE's coarse state: QUEUED/PENDING/IN_PROGRESS/COMPLETED.
 Translated from GitHub's `status' to the Bitbucket vocabulary."

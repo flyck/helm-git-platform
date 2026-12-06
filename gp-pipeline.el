@@ -603,10 +603,12 @@ not popped up -- the result arrives as an OS notification (see
   :type 'string :group 'bitbucket)
 
 (defcustom gp-pipeline-deploy-notify t
-  "Whether a finished deploy script raises an OS notification.
-Reports that the step was TRIGGERED, not that the deployment finished;
-use `gp-deploy-watch' for the actual outcome.  Narrows the package-wide
-`gp-notify': the notification is sent only when both are non-nil."
+  "Whether a deploy script that FAILED to trigger its step notifies.
+A successful trigger never notifies: the deployment's own result does,
+once `gp-deploy-watch' has seen the job finish.  Narrows the
+package-wide `gp-notify': the notification is sent only when both are
+non-nil.  A caller passing ON-EXIT to `gp-pipeline--deploy-run' reports
+the outcome itself, so no notification is raised for it here."
   :type 'boolean :group 'bitbucket)
 
 (defun gp-pipeline--deploy-env (full-name branch pipeline step pr)
@@ -696,11 +698,13 @@ so the step line shows a spinner and elapsed time."
              (goto-char (point-max))
              (insert (format "=== %s ===\n" (string-trim event)))))
          ;; OK means the step was triggered, NOT that the deployment
-         ;; succeeded; only `gp-deploy-watch' sees that verdict.
-         (when gp-pipeline-deploy-notify
-           (gp-notify (if ok "Deploy triggered" "Deploy trigger failed")
+         ;; succeeded; only `gp-deploy-watch' sees that verdict, so only a
+         ;; failed trigger is worth a notification -- and only when no
+         ;; caller (ON-EXIT) reports the outcome itself.
+         (when (and gp-pipeline-deploy-notify (not ok) (not on-exit))
+           (gp-notify "🔴 Deploy trigger failed"
                       (format "%s — %s" name full-name)
-                      (not ok)))
+                      t))
          (when ok
            (message "Deploy triggered for %S; Bitbucket is now running it" name)
            ;; A deploy can supersede an earlier PR's, whose commit never
@@ -723,6 +727,24 @@ so the step line shows a spinner and elapsed time."
          (when on-exit (funcall on-exit ok)))))))
 
 ;;;; Actions -------------------------------------------------------------------
+
+(declare-function gp-deploy-watch-track "gp-deploy-watch")
+
+(defun gp-pipeline--deploy-outcome-reporter (full-name branch pipeline step pr)
+  "Return an ON-EXIT for `gp-pipeline--deploy-run' that reports the real result.
+A clean exit only means STEP was triggered, so the job is handed to
+`gp-deploy-watch-track', which notifies once it has finished.  A failed
+trigger notifies straight away."
+  (lambda (ok)
+    (if ok
+        (progn
+          (require 'gp-deploy-watch)
+          (gp-deploy-watch-track full-name branch pipeline step pr))
+      (when gp-pipeline-deploy-notify
+        (gp-notify (format "🔴 Deploy trigger failed: %s"
+                           (or (alist-get 'name step) "?"))
+                   (format "%s — see %s" full-name gp-pipeline-deploy-buffer)
+                   t)))))
 
 (defun gp-pipeline--at-point ()
   "Return (PIPELINE . STEPS) for the section at point, or signal."
@@ -816,7 +838,9 @@ which re-executes everything up to the gate."
                      (?n "new run"
                          "trigger a NEW pipeline run of this definition (re-runs earlier steps)")
                      (?q "quit" "do nothing")))))
-      (?s (gp-pipeline--deploy-run full-name branch pipeline step gp--pr))
+      (?s (gp-pipeline--deploy-run
+           full-name branch pipeline step gp--pr
+           (gp-pipeline--deploy-outcome-reporter full-name branch pipeline step gp--pr)))
       (?b (browse-url (gp-pipeline-web-url full-name pipeline step)))
       (?n (condition-case e
               (progn
@@ -844,7 +868,9 @@ and a SUCCESSFUL result; state: %s, result: %s)"
                   name (or (gp-pipeline-step-state step) "?")
                   (or (gp-pipeline-step-result step) "?")))
     (when (yes-or-no-p (format "Redeploy already-successful step %S? " name))
-      (gp-pipeline--deploy-run full-name branch pipeline step gp--pr))))
+      (gp-pipeline--deploy-run
+       full-name branch pipeline step gp--pr
+       (gp-pipeline--deploy-outcome-reporter full-name branch pipeline step gp--pr)))))
 
 (defun gp-detail-pipeline-arm-deploy ()
   "Arm the manual step at point to run as soon as the build reaches it.

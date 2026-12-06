@@ -259,6 +259,8 @@
   (github-pipeline-number pipeline))
 (cl-defmethod gp--pipeline-commit ((_ git-platform-github) pipeline)
   (github-pipeline-commit pipeline))
+(cl-defmethod gp--pipeline-branch ((_ git-platform-github) pipeline)
+  (github-pipeline-branch pipeline))
 (cl-defmethod gp--commit-message ((_ git-platform-github) full-name hash)
   (github-commit-message full-name hash))
 (cl-defmethod gp--commit-message-async ((_ git-platform-github) full-name hash callback)

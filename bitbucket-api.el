@@ -1347,6 +1347,10 @@ to :reviewing.  Order within each group is preserved."
   "Return PIPELINE's target commit hash, or nil."
   (let-alist pipeline .target.commit.hash))
 
+(defun bitbucket-pipeline-branch (pipeline)
+  "Return the branch PIPELINE ran on, or nil."
+  (let-alist pipeline .target.ref_name))
+
 (defun bitbucket-commit-message (full-name hash)
   "Return the commit message for HASH in FULL-NAME, or nil.
 Cached, since commit messages are immutable.  The pipelines list

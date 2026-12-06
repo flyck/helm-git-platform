@@ -29,12 +29,18 @@
 ;;
 ;; The state a watcher moves through:
 ;;
-;;   waiting  -- polling; the step is not runnable yet
-;;   firing   -- the gate opened; the trigger is running
-;;   done     -- fired successfully
-;;   failed   -- the trigger errored, or the run finished without ever
-;;               opening the gate
+;;   waiting   -- polling; the step is not runnable yet
+;;   firing    -- the gate opened; the trigger is running
+;;   deploying -- triggered; polling until the job itself finishes
+;;   done      -- the job finished SUCCESSFUL
+;;   failed    -- the job failed, the trigger errored, or the gate can
+;;                never open (an earlier step failed, the run finished)
 ;;   cancelled -- cancelled by hand
+;;
+;; Only `done' and `failed' notify, so a notification always means the
+;; deployment itself is over -- never just that a button was pressed.
+;; `T' on a gate uses the same machinery (`gp-deploy-watch-track'):
+;; it starts a watcher straight in `deploying'.
 
 ;;; Code:
 
@@ -69,6 +75,13 @@ polling until Emacs exits."
   "How many events one watcher keeps in memory; older ones are dropped."
   :type 'integer :group 'bitbucket)
 
+(defcustom gp-deploy-watch-gate-attempts 3
+  "How often the deploy script may fail on one earlier gate before giving up.
+A gate the API reports open can still refuse the script for a moment
+\(e.g. the build page has not caught up yet), so a failed press is
+retried on a later poll rather than counted as pressed."
+  :type 'integer :group 'bitbucket)
+
 (defcustom gp-deploy-watch-confirm t
   "When non-nil, arming a watcher asks first.
 Arming schedules a deployment that fires without a further keypress."
@@ -101,7 +114,12 @@ Arming schedules a deployment that fires without a further keypress."
   timer          ; the poll timer, or nil
   started        ; float-time when armed
   fired-gates    ; names of earlier gates already pressed, so none is pressed twice
-  log)           ; newest-first list of (TIMESTAMP . STRING)
+  log            ; newest-first list of (TIMESTAMP . STRING)
+  ;; Last, so watchers made before a live reload keep their slot layout.
+  gate-failures  ; alist NAME -> how often the deploy script failed on that gate
+  fired-step-id  ; id of the target step when it was triggered
+  fired-was-done ; non-nil when that step had already COMPLETED (a redeploy)
+  deploy-started) ; float-time the job was triggered, or nil
 
 (defvar gp-deploy-watch--registry (make-hash-table :test 'equal)
   "KEY -> `gp-deploy-watch', every watcher currently armed or finished.
@@ -144,7 +162,7 @@ gates\", so arming can say which."
 
 (defun gp-deploy-watch-active-p (w)
   "Return non-nil when watcher W is still working."
-  (memq (gp-deploy-watch-state w) '(waiting firing)))
+  (memq (gp-deploy-watch-state w) '(waiting firing deploying)))
 
 ;;;; Event log ------------------------------------------------------------------
 
@@ -188,9 +206,12 @@ unattended; `cancelled' does not, as the user just did that."
                           #'gp-deploy-watch--tick w))))
 
 (defun gp-deploy-watch--timed-out-p (w)
-  "Return non-nil when watcher W has waited past `gp-deploy-watch-timeout'."
+  "Return non-nil when watcher W has waited past `gp-deploy-watch-timeout'.
+Once deploying, the clock restarts at the trigger, so a long wait for
+the gate does not cut the job's own run short."
   (and gp-deploy-watch-timeout
-       (> (- (float-time) (gp-deploy-watch-started w))
+       (> (- (float-time) (or (gp-deploy-watch-deploy-started w)
+                              (gp-deploy-watch-started w)))
           gp-deploy-watch-timeout)))
 
 (defun gp-deploy-watch--steps-of (w data)
@@ -249,9 +270,13 @@ qualify (`gp-deploy-watch-schedulable-p')."
    ((not (gp-deploy-watch-active-p w)) (gp-deploy-watch--cancel-timer w))
    ((gp-deploy-watch--timed-out-p w)
     (gp-deploy-watch--cancel-timer w)
-    (gp-deploy-watch--set-state
-     w 'failed "gave up after %ds without the gate opening"
-     (round (- (float-time) (gp-deploy-watch-started w)))))
+    (if (eq (gp-deploy-watch-state w) 'deploying)
+        (gp-deploy-watch--set-state
+         w 'failed "%S did not finish within %ds; check the build"
+         (gp-deploy-watch-step-name w) gp-deploy-watch-timeout)
+      (gp-deploy-watch--set-state
+       w 'failed "gave up after %ds without the gate opening"
+       (round (- (float-time) (gp-deploy-watch-started w))))))
    (t
     (condition-case e
         (gp-pipeline-fetch-for-branch-async
@@ -270,7 +295,10 @@ anything ahead of the target failed (give up), is the target itself
 open with every earlier step completed (fire it), is an earlier gate
 open (press it and keep waiting), has the build finished without
 opening it (give up).  Otherwise keep waiting."
-  (when (gp-deploy-watch-active-p w)
+  (cond
+   ((eq (gp-deploy-watch-state w) 'deploying)
+    (gp-deploy-watch--follow-deploy w data))
+   ((gp-deploy-watch-active-p w)
     (let* ((run (and data (gp-deploy-watch--steps-of w data)))
            (pipeline (car run))
            (steps (cdr run))
@@ -325,13 +353,94 @@ opening it (give up).  Otherwise keep waiting."
         (gp-deploy-watch--log w "waiting -- step %S is %s"
                               (gp-deploy-watch-step-name w)
                               (or (gp-pipeline-step-state step) "?"))
-        (gp-deploy-watch--rearm w))))))
+        (gp-deploy-watch--rearm w)))))))
+
+;;;; Following the triggered job ------------------------------------------------
+
+(defun gp-deploy-watch--start-deploying (w step)
+  "Move W to `deploying' now that its target STEP has been triggered.
+Records what the step looked like at the trigger, so
+`gp-deploy-watch--job-finished-p' can tell this run of it from the
+previous one, then keeps polling until the job finishes."
+  (setf (gp-deploy-watch-fired-step-id w) (gp-pipeline-step-id step)
+        (gp-deploy-watch-fired-was-done w)
+        (equal (gp-pipeline-step-state step) "COMPLETED")
+        (gp-deploy-watch-deploy-started w) (float-time))
+  (gp-deploy-watch--set-state w 'deploying "%S triggered; waiting for the job to finish"
+                              (gp-deploy-watch-step-name w))
+  (gp-deploy-watch--rearm w))
+
+(defun gp-deploy-watch--job-finished-p (w step)
+  "Return non-nil when STEP shows the result of the job W triggered.
+A redeployed step was already COMPLETED when triggered, so its old
+result only counts once the step carries a new id (a re-run)."
+  (and (equal (gp-pipeline-step-state step) "COMPLETED")
+       (or (not (gp-deploy-watch-fired-was-done w))
+           (not (equal (gp-pipeline-step-id step)
+                       (gp-deploy-watch-fired-step-id w))))))
+
+(defun gp-deploy-watch--follow-deploy (w data)
+  "Poll result for a `deploying' watcher W, given fetched DATA.
+Ends W as `done' when the triggered step succeeded and `failed' when it
+did not; otherwise keeps waiting."
+  (let* ((run (and data (gp-deploy-watch--steps-of w data)))
+         (pipeline (car run))
+         (step (cl-find (gp-deploy-watch-step-name w) (cdr run)
+                        :key (lambda (s) (alist-get 'name s)) :test #'equal))
+         (build (or (and pipeline (gp-pipeline-number pipeline)) "?")))
+    (cond
+     ((null step)
+      (gp-deploy-watch--log w "deploying -- no data for %S this poll"
+                            (gp-deploy-watch-step-name w))
+      (gp-deploy-watch--rearm w))
+     ((not (gp-deploy-watch--job-finished-p w step))
+      (gp-deploy-watch--log w "deploying -- %S is %s"
+                            (gp-deploy-watch-step-name w)
+                            (or (gp-pipeline-step-state step) "?"))
+      (gp-deploy-watch--rearm w))
+     ((equal (gp-pipeline-step-result step) "SUCCESSFUL")
+      (gp-deploy-watch--cancel-timer w)
+      (gp-deploy-watch--set-state w 'done "%S succeeded on build %s"
+                                  (gp-deploy-watch-step-name w) build))
+     (t
+      (gp-deploy-watch--cancel-timer w)
+      (gp-deploy-watch--set-state w 'failed "%S %s on build %s"
+                                  (gp-deploy-watch-step-name w)
+                                  (downcase (or (gp-pipeline-step-result step) "failed"))
+                                  build)))))
+
+(defun gp-deploy-watch-track (full-name branch pipeline step pr)
+  "Follow STEP of PIPELINE, already triggered by hand, until its job finishes.
+Notifies on the result like an armed watcher does.  BRANCH is a
+fallback for when PIPELINE does not name its own.  When a watcher on
+this step is already active it is the one reporting, and is returned
+unchanged."
+  (let* ((branch (or (ignore-errors (gp-pipeline-branch pipeline)) branch))
+         (name (alist-get 'name step))
+         (key (gp-deploy-watch--key full-name branch name))
+         (existing (gethash key gp-deploy-watch--registry)))
+    (if (and existing (gp-deploy-watch-active-p existing))
+        existing
+      (let ((w (gp-deploy-watch--make
+                :key key :full-name full-name :branch branch
+                :commit (ignore-errors (gp-pipeline-commit pipeline))
+                :step-name name :pipeline-id (gp-pipeline-id pipeline)
+                :pr pr :state 'firing :detail "triggered by hand"
+                :started (float-time) :log nil)))
+        (puthash key w gp-deploy-watch--registry)
+        (gp-deploy-watch--start-deploying w step)
+        w))))
 
 (defun gp-deploy-watch--fire-blocking (w pipeline gate)
   "Press GATE of PIPELINE, an open gate standing between W and its target.
 Does not finish the watcher.  Each gate is pressed once (recorded on
 W), since a gate still reads as open for a moment after triggering.
-Re-triggering starts a NEW run with its own id, so W's followed run is
+
+With `gp-pipeline-deploy-script' the press is asynchronous and advances
+THIS build in place, so W keeps following the same run; when the script
+fails the gate is forgotten again, so a later poll presses it anew (up
+to `gp-deploy-watch-gate-attempts' times).  Without a script the API
+re-triggers, starting a NEW run with its own id, so W's followed run is
 cleared for `gp-deploy-watch--steps-of' to adopt the new one."
   (let ((name (or (alist-get 'name gate) "?")))
     (if (member name (gp-deploy-watch-fired-gates w))
@@ -343,13 +452,14 @@ cleared for `gp-deploy-watch--steps-of' to adopt the new one."
       (condition-case e
           (progn
             (if gp-pipeline-deploy-script
-                (gp-pipeline--deploy-run (gp-deploy-watch-full-name w)
-                                         (gp-deploy-watch-branch w)
-                                         pipeline gate (gp-deploy-watch-pr w))
+                (gp-pipeline--deploy-run
+                 (gp-deploy-watch-full-name w) (gp-deploy-watch-branch w)
+                 pipeline gate (gp-deploy-watch-pr w)
+                 (lambda (ok) (gp-deploy-watch--gate-script-exited w name ok)))
               (gp-pipeline-run-manual-step (gp-deploy-watch-full-name w)
                                            (gp-deploy-watch-branch w)
-                                           pipeline gate))
-            (setf (gp-deploy-watch-pipeline-id w) nil)
+                                           pipeline gate)
+              (setf (gp-deploy-watch-pipeline-id w) nil))
             (gp-deploy-watch--log w "pressed %S; still waiting for %S"
                                   name (gp-deploy-watch-step-name w))
             (gp-deploy-watch--rearm w))
@@ -358,6 +468,27 @@ cleared for `gp-deploy-watch--steps-of' to adopt the new one."
          (gp-deploy-watch--set-state
           w 'failed "could not press the earlier gate %S: %s"
           name (error-message-string e)))))))
+
+(defun gp-deploy-watch--gate-script-exited (w name ok)
+  "Handle the deploy script's exit after pressing earlier gate NAME for W.
+OK non-nil means it exited cleanly.  On failure the gate is no longer
+counted as pressed, so the next poll tries again while it is still
+open; after `gp-deploy-watch-gate-attempts' failures W gives up."
+  (when (and (not ok) (gp-deploy-watch-active-p w))
+    (let* ((cell (or (assoc name (gp-deploy-watch-gate-failures w))
+                     (car (push (cons name 0) (gp-deploy-watch-gate-failures w)))))
+           (n (setcdr cell (1+ (cdr cell)))))
+      (setf (gp-deploy-watch-fired-gates w)
+            (delete name (gp-deploy-watch-fired-gates w)))
+      (if (>= n gp-deploy-watch-gate-attempts)
+          (progn
+            (gp-deploy-watch--cancel-timer w)
+            (gp-deploy-watch--set-state
+             w 'failed "deploy script failed %d times on the earlier gate %S; see %s"
+             n name gp-pipeline-deploy-buffer))
+        (gp-deploy-watch--log
+         w "deploy script failed on %S (attempt %d of %d); will press it again"
+         name n gp-deploy-watch-gate-attempts)))))
 
 ;;;; Firing ---------------------------------------------------------------------
 
@@ -379,18 +510,25 @@ cleared for `gp-deploy-watch--steps-of' to adopt the new one."
               (gp-pipeline--deploy-run
                full-name branch pipeline step (gp-deploy-watch-pr w)
                (lambda (ok)
-                 (if ok
-                     (gp-deploy-watch--set-state
-                      w 'done "deploy triggered for %S; Bitbucket is running it"
-                      (gp-deploy-watch-step-name w))
-                   (gp-deploy-watch--set-state
-                    w 'failed "deploy script failed for %S; see %s"
-                    (gp-deploy-watch-step-name w) gp-pipeline-deploy-buffer)))))
+                 (cond
+                  ((not (gp-deploy-watch-active-p w)))  ; cancelled meanwhile
+                  (ok (gp-deploy-watch--start-deploying w step))
+                  (t (gp-deploy-watch--set-state
+                      w 'failed "deploy script failed for %S; see %s"
+                      (gp-deploy-watch-step-name w) gp-pipeline-deploy-buffer))))))
           (gp-deploy-watch--log
            w "no deploy script; using the backend's manual-step API")
           (gp-pipeline-run-manual-step full-name branch pipeline step)
-          (gp-deploy-watch--set-state
-           w 'done "triggered via the API (re-runs the steps before the gate)"))
+          ;; The API starts a NEW run whose result this watcher cannot
+          ;; follow, so it ends here -- quietly, since nothing is known
+          ;; about the deployment yet.
+          (setf (gp-deploy-watch-state w) 'done)
+          (gp-deploy-watch--log
+           w "triggered via the API (re-runs the steps before the gate); result not followed")
+          (setf (gp-deploy-watch-detail w)
+                "triggered via the API (re-runs the steps before the gate); result not followed")
+          (message "gp: %S triggered via the API (a new pipeline run)"
+                   (gp-deploy-watch-step-name w)))
       (error
        (gp-deploy-watch--set-state w 'failed "trigger failed: %s"
                                    (error-message-string e))))))
@@ -398,12 +536,15 @@ cleared for `gp-deploy-watch--steps-of' to adopt the new one."
 (defun gp-deploy-watch--notify (w)
   "Report watcher W's outcome, and refresh any detail view showing it.
 Raises an OS notification as well as an echo-area message."
-  (let ((failed (eq (gp-deploy-watch-state w) 'failed)))
+  (let ((failed (eq (gp-deploy-watch-state w) 'failed))
+        (fired (gp-deploy-watch-deploy-started w)))
     ;; The emoji carries the status (notifiers offer no colour control).
-    ;; "Triggered", not "Deployed": nothing here observes the deploy itself.
+    ;; `done' is only reached once the job itself succeeded.
     (gp-notify (format "%s %s %s"
                        (if failed "🔴" "🟢")
-                       (if failed "Deploy blocked:" "Deploy triggered:")
+                       (cond ((not failed) "Deployed:")
+                             (fired "Deploy failed:")
+                             (t "Deploy blocked:"))
                        (gp-deploy-watch-step-name w))
                (format "%s\n%s on %s"
                        (gp-deploy-watch-detail w)
@@ -482,6 +623,7 @@ Matches the glyphs of the OS notification."
   (pcase state
     ('waiting "⏳")
     ('firing "🚀")
+    ('deploying "🚀")
     ('done "🟢")
     ('failed "🔴")
     ('cancelled "⚪")

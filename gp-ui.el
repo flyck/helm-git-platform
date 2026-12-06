@@ -25,6 +25,7 @@
 (require 'gp-pr-actions)
 
 (declare-function gp-deploy-watch-list-show "gp-deploy-watch")
+(declare-function gp-deploy-watch-arm "gp-deploy-watch")
 (declare-function gp-checkout--git "gp-checkout")
 (declare-function gp-checkout-current-branch "gp-checkout")
 (declare-function gp-checkout-dirty-count "gp-checkout")
@@ -1334,7 +1335,14 @@ edit button follows, even with no labels yet."
            'merge "🔀 Merge [M]"
            "Merge this pull request (C-u for the merge strategy)"
            (lambda () (gp--detail-run-action
-                       buf 'merge (lambda () (gp-ui-merge-pr pr)))))))
+                       buf 'merge (lambda () (gp-ui-merge-pr pr)))))
+          (when gp-pipeline-deploy-script
+            (insert "   ")
+            (gp--insert-action-button/spinner
+             'merge "🚀 Merge & deploy [C-c M]"
+             "Merge, then run a deploy step (e.g. LIVE) as soon as the merge build reaches it"
+             (lambda () (gp--detail-run-action
+                         buf 'merge (lambda () (gp-ui-merge-and-deploy-pr pr))))))))
       ;; review actions, only on others' open PRs you can review
       (when (and (gp-pr-open-p pr)
                  (not (gp-pr-authored-by-p pr (gp-user-uuid))))
@@ -1426,6 +1434,7 @@ edit button follows, even with no labels yet."
   "N"   #'gp-detail-edit-title
   "C"   #'gp-detail-add-general-comment
   "M"   #'gp-detail-merge               ;; merge (C-u picks the strategy)
+  "C-c M" #'gp-detail-merge-and-deploy  ;; merge, then deploy the merge build
   "+"   #'gp-detail-like-comment        ;; quick 👍 toggle on the comment at point
   "!"   #'gp-detail-react-to-comment    ;; pick any reaction (where supported)
   "f"   #'gp-detail-goto-comment
@@ -1473,6 +1482,13 @@ edit button follows, even with no labels yet."
 With \\[universal-argument] ARG, choose the merge strategy."
   (interactive "P")
   (gp-ui-merge-pr gp--pr arg))
+
+(defun gp-detail-merge-and-deploy (&optional arg)
+  "Merge the PR shown in this buffer, then deploy its merge build.
+Asks which manual step (e.g. the LIVE deployment) to run once the
+build reaches it.  With \\[universal-argument] ARG, choose the merge strategy."
+  (interactive "P")
+  (gp-ui-merge-and-deploy-pr gp--pr arg))
 
 (defun gp-detail-add-general-comment ()
   "Add a general (non-inline) comment on the PR shown in this buffer."
@@ -1953,8 +1969,83 @@ signalled, since the merge has already happened."
           (format "local branch %s kept (%s)" branch
                   (car (split-string (cdr res) "\n")))))))))
 
-(defun gp-ui-merge-pr (pr &optional arg)
+(defvar gp-merge-deploy-history nil
+  "Minibuffer history of the steps picked for merge-and-deploy.")
+
+(defun gp--manual-step-names (data)
+  "Return the names of the manual steps in pipeline DATA's current runs."
+  (let (names)
+    (pcase-dolist (`(,_pipeline . ,steps) (plist-get data :current))
+      (dolist (s steps)
+        (when (and (gp-pipeline-step-manual-p s) (alist-get 'name s))
+          (cl-pushnew (alist-get 'name s) names :test #'equal))))
+    (nreverse names)))
+
+(defun gp--destination-manual-step-names (pr)
+  "Return the manual step names of the latest run on PR's destination branch.
+That run is the shape the merge commit's build will have.  Empty when
+it cannot be fetched."
+  (ignore-errors
+    (let* ((full-name (gp-pr-full-name pr))
+           (pipeline (car (gp-pipelines-for-branch
+                           full-name (gp-pr-destination-branch pr) 1)))
+           (steps (and pipeline
+                       (gp-pipeline-steps full-name (gp-pipeline-id pipeline)))))
+      (gp--manual-step-names (list :current (list (cons pipeline steps)))))))
+
+(defun gp--read-deploy-step (pr)
+  "Ask which manual step to run once PR's merge build reaches it."
+  (let* ((names (delete-dups
+                 (append (gp--destination-manual-step-names pr)
+                         (gp--manual-step-names
+                          (bound-and-true-p gp--detail-pipelines)))))
+         (default (or (car (seq-filter (lambda (h) (member h names))
+                                       gp-merge-deploy-history))
+                      (car (last names))
+                      (car gp-merge-deploy-history))))
+    (completing-read (format-prompt "After merging, deploy" default)
+                     names nil nil nil 'gp-merge-deploy-history default)))
+
+(defun gp-ui-merge-and-deploy-pr (pr &optional arg)
+  "Merge PR, then deploy its merge build through a step picked from a list.
+The step runs as soon as the destination branch's build reaches it,
+approving any earlier gates on the way (see `gp-deploy-watch'), and the
+notification comes when that deployment has finished.  ARG as for
+`gp-ui-merge-pr'."
+  (unless (gp-pr-open-p pr)
+    (user-error "PR #%s is not open" (alist-get 'id pr)))
+  (gp-ui-merge-pr pr arg (gp--read-deploy-step pr)))
+
+(defun gp--merge-arm-deploy (pr step-name)
+  "Arm a deploy watcher for STEP-NAME on just-merged PR's merge build.
+Re-reads PR for its merge commit: without it the watcher could press a
+gate of an OLDER build on the branch, so it refuses instead.  Returns a
+status string."
+  (require 'gp-deploy-watch)
+  (let* ((full-name (gp-pr-full-name pr))
+         (merged (or (ignore-errors (gp-pull-request full-name (alist-get 'id pr)))
+                     pr))
+         (commit (ignore-errors (gp-pr-merge-commit merged)))
+         (branch (or (ignore-errors (gp-pr-destination-branch merged))
+                     (gp-pr-destination-branch pr))))
+    (if (not commit)
+        (progn
+          (gp-notify (format "🔴 Deploy not started: %s" step-name)
+                     (format "%s: merged, but the merge commit is unknown -- arm it with A"
+                             full-name)
+                     t)
+          (format "NOT deploying %S: merge commit unknown (use A on the step)" step-name))
+      (condition-case e
+          (progn
+            (gp-deploy-watch-arm full-name branch commit step-name merged)
+            (format "deploying %S once %s's build reaches it" step-name branch))
+        (error
+         (format "could not arm %S: %s" step-name (error-message-string e)))))))
+
+(defun gp-ui-merge-pr (pr &optional arg deploy-step)
   "Merge PR after confirmation, then tidy up the local branch.
+With DEPLOY-STEP, also arm a deploy watcher for that step on the merge
+build (see `gp-ui-merge-and-deploy-pr').
 With ARG (\\[universal-argument]), pick the merge strategy from the ones
 the forge permits; otherwise its default is used and named in the
 prompt.  A PR whose latest build failed needs a second confirmation.
@@ -1985,18 +2076,25 @@ which removes it itself when `gp-merge-close-source-branch' asked it to."
                (format "PR #%s's last build FAILED -- merge anyway? " id))
         (user-error "Aborted")))
     (unless (yes-or-no-p
-             (format "Merge PR #%s with %s (%s)? " id
-                     (or strategy "the forge's default") source))
+             (format "Merge PR #%s with %s (%s)%s? " id
+                     (or strategy "the forge's default") source
+                     (if deploy-step
+                         (format " and then run %S (approving earlier gates)"
+                                 deploy-step)
+                       "")))
       (user-error "Aborted"))
     (message "Merging PR #%s…" id)
     (gp-merge-pull-request full-name id strategy nil gp-merge-close-source-branch)
+    (gp-invalidate-pr-caches pr)
+    ;; After the invalidation: arming re-reads the PR for its merge commit.
     (let ((tidied (when gp-merge-delete-local-branch
-                    (gp--merge-delete-local-branch pr branch))))
-      (gp-invalidate-pr-caches pr)
+                    (gp--merge-delete-local-branch pr branch)))
+          (deploy (when deploy-step (gp--merge-arm-deploy pr deploy-step))))
       (gp-detail-refresh)
-      (message "Merged PR #%s with %s (%s)%s" id
+      (message "Merged PR #%s with %s (%s)%s%s" id
                (or strategy "the forge's default") source
-               (if tidied (format "; %s" tidied) "")))))
+               (if tidied (format "; %s" tidied) "")
+               (if deploy (format "; %s" deploy) "")))))
 
 (defun gp-ui-set-draft (pr draft)
   "Set PR's draft flag to DRAFT, then refresh the detail buffer."
