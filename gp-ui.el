@@ -254,6 +254,10 @@ on the PR branch -- that is the one carrying the deployment.")
   "Pipeline data plist (:current :recent) for the detail buffer, or nil.")
 (defvar-local gp--detail-pipeline-timer nil
   "Poll timer re-fetching pipelines while a current run is unfinished, or nil.")
+(defvar-local gp--detail-merge-pipeline-timer nil
+  "Poll timer re-fetching `gp--detail-merge-pipelines', or nil.")
+(defvar-local gp--detail-merge-pipeline-misses 0
+  "Consecutive merge-pipeline polls that found no run for the merge commit.")
 (defvar-local gp--detail-commits nil
   "List of plists (:hash :summary :author :date) for the detail buffer, or nil.
 Newest first.  Fetched asynchronously via `gp-pull-request-commits-async'
@@ -1643,6 +1647,7 @@ pipeline section it points at the pipeline."
     (when (fboundp 'help-at-pt-set-timer) (help-at-pt-set-timer)))
   (setq-local word-wrap t)
   (add-hook 'kill-buffer-hook #'gp--detail-cancel-pipeline-timer nil t)
+  (add-hook 'kill-buffer-hook #'gp--detail-cancel-merge-pipeline-timer nil t)
   ;; Polling stops when the buffer leaves the screen, so resume on return.
   (add-hook 'window-selection-change-functions
             #'gp--detail-maybe-resume-pipelines nil t))
@@ -2470,10 +2475,11 @@ Costs one API call to list pipelines plus one per pipeline for its
 steps; set to nil to skip it."
   :type 'boolean :group 'bitbucket)
 
-(defcustom gp-detail-pipeline-poll-interval 6
+(defcustom gp-detail-pipeline-poll-interval 5
   "Seconds between pipeline re-fetches while a current run is unfinished.
-Polling stops once every current-commit pipeline has finished.  Set to
-0 to disable."
+Applies to the PR branch's runs and to a merged PR's merge build (the
+\"After merge\" section, where deployments run).  Polling stops once
+every current-commit pipeline has finished.  Set to 0 to disable."
   :type 'integer :group 'bitbucket)
 
 (defcustom gp-detail-pipeline-watch-interval 1
@@ -2524,6 +2530,31 @@ else nil.  Both require VISIBLE, so off-screen buffers never poll."
     (cancel-timer gp--detail-pipeline-timer)
     (setq gp--detail-pipeline-timer nil)))
 
+(defun gp--detail-cancel-merge-pipeline-timer ()
+  "Cancel the current detail buffer's merge-build poll timer, if any."
+  (when (timerp gp--detail-merge-pipeline-timer)
+    (cancel-timer gp--detail-merge-pipeline-timer))
+  (setq gp--detail-merge-pipeline-timer nil))
+
+(defcustom gp-detail-merge-pipeline-wait-polls 60
+  "How many polls to wait for a merge commit's build to appear.
+Right after a merge Bitbucket has not started the build yet, so an
+empty answer is polled again -- but not forever, as some destination
+branches run no pipeline at all."
+  :type 'integer :group 'bitbucket)
+
+(defun gp--detail-merge-pipeline-poll-p (data visible)
+  "Return non-nil when the merge build should be fetched again.
+DATA is the latest `gp--detail-merge-pipelines' (nil when the fetch
+failed or no run exists yet); VISIBLE whether the buffer is shown.
+Polls while a run is unfinished, and while none has appeared yet up to
+`gp-detail-merge-pipeline-wait-polls' times."
+  (and visible
+       (> gp-detail-pipeline-poll-interval 0)
+       (if (plist-get data :current)
+           (gp--detail-pipelines-running-p data)
+         (< gp--detail-merge-pipeline-misses gp-detail-merge-pipeline-wait-polls))))
+
 (defun gp--detail-maybe-resume-pipelines (&optional _frame-or-window)
   "Resume pipeline polling when a detail buffer becomes selected again.
 Polling only runs while the buffer is displayed."
@@ -2533,7 +2564,13 @@ Polling only runs while the buffer is displayed."
              gp--pr
              (eq (current-buffer) (window-buffer (selected-window)))
              (gp--detail-pipeline-poll-mode gp--detail-pipelines t))
-    (gp--detail-load-pipelines (current-buffer) gp--pr)))
+    (gp--detail-load-pipelines (current-buffer) gp--pr))
+  (when (and (derived-mode-p 'gp-detail-mode)
+             gp--pr
+             (not gp--detail-merge-pipeline-timer)
+             (eq (current-buffer) (window-buffer (selected-window)))
+             (gp--detail-pipelines-running-p gp--detail-merge-pipelines))
+    (gp--detail-load-merge-pipelines (current-buffer) gp--pr)))
 
 (defun gp--render-detail-into (buf pr comments stats &optional diff pipelines)
   "Render PR/COMMENTS/STATS (and per-file DIFF, PIPELINES) into BUF."
@@ -2716,30 +2753,57 @@ wanting fresh data bind `gp-cache-ttl' to 0 around the call."
          full-name id
          (lambda (ok value) (finish-one ok value 'comments)))))))
 
-(defun gp--detail-load-merge-pipelines (buf pr)
+(defun gp--detail-load-merge-pipelines (buf pr &optional delay)
   "Fetch the destination-branch pipeline of a merged PR into BUF.
 Only when the backend can name the merge commit; that run lives on
-the destination branch, so the PR-branch fetch never sees it."
+the destination branch, so the PR-branch fetch never sees it.  Starts
+after DELAY seconds (default 0.3), and keeps polling every
+`gp-detail-pipeline-poll-interval' while BUF is shown and the build is
+unfinished (see `gp--detail-merge-pipeline-poll-p') -- that build
+carries the deployments, whose state would otherwise freeze."
   (when (and (ignore-errors (gp-pr-merged-p pr))
-             gp-detail-show-pipelines)
+             gp-detail-show-pipelines
+             (buffer-live-p buf))
     (let ((full-name (gp-pr-full-name pr))
           (dest (ignore-errors (gp-pr-destination-branch pr)))
           (merge-commit (ignore-errors (gp-pr-merge-commit pr))))
       (when (and dest merge-commit)
-        (run-at-time
-         0.3 nil
-         (lambda ()
-           (when (buffer-live-p buf)
-             (condition-case e
-                 (gp-pipeline-fetch-for-branch-async
-                  full-name dest merge-commit
-                  (lambda (data)
-                    (when (and data (buffer-live-p buf))
-                      (with-current-buffer buf
-                        (when (gp--detail-buffer-shows-p buf pr)
-                          (setq gp--detail-merge-pipelines data)
-                          (gp--detail-rerender buf))))))
-               (error (gp-log-error "merge pipelines: %s" (error-message-string e)))))))))))
+        (with-current-buffer buf
+          (gp--detail-cancel-merge-pipeline-timer)
+          (unless delay (setq gp--detail-merge-pipeline-misses 0))
+          (setq gp--detail-merge-pipeline-timer
+                (run-at-time
+                 (or delay 0.3) nil
+                 (lambda ()
+                   (when (buffer-live-p buf)
+                     (with-current-buffer buf
+                       (setq gp--detail-merge-pipeline-timer nil))
+                     (condition-case e
+                         (gp-pipeline-fetch-for-branch-async
+                          full-name dest merge-commit
+                          (lambda (data)
+                            (gp--detail-merge-pipelines-arrived buf pr data)))
+                       (error (gp-log-error "merge pipelines: %s"
+                                            (error-message-string e)))))))))))))
+
+(defun gp--detail-merge-pipelines-arrived (buf pr data)
+  "Fold merge-build DATA for PR into BUF, then schedule the next poll.
+A nil DATA (failed fetch) keeps what is shown and is simply retried."
+  (when (and (buffer-live-p buf) (gp--detail-buffer-shows-p buf pr))
+    (with-current-buffer buf
+      (if (plist-get data :current)
+          (setq gp--detail-merge-pipeline-misses 0)
+        (cl-incf gp--detail-merge-pipeline-misses))
+      (when (and data (not (equal data gp--detail-merge-pipelines)))
+        (setq gp--detail-merge-pipelines data)
+        (gp--detail-rerender buf))
+      (when (gp--detail-pipelines-running-p gp--detail-merge-pipelines)
+        (gp-pipeline--spinner-ensure))
+      (when (gp--detail-merge-pipeline-poll-p
+             (or data gp--detail-merge-pipelines)
+             (gp--detail-buffer-visible-p buf))
+        (gp--detail-load-merge-pipelines
+         buf pr gp-detail-pipeline-poll-interval)))))
 
 (defun gp--detail-load-mergeability (buf pr)
   "Fetch PR's mergeability and fold it into BUF, redrawing if it changed.

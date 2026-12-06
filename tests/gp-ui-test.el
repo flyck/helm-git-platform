@@ -2111,6 +2111,75 @@ PR-branch fetch never sees it."
         (let ((inhibit-read-only t)) (gp--insert-merge-pipelines pr))
         (should (equal (buffer-string) ""))))))
 
+;;;; Merge-build polling -----------------------------------------------------------
+
+(defun gp-test--merge-run (step-state &optional result)
+  "Merge-build data whose run has a LIVE step in STEP-STATE (and RESULT)."
+  (let ((finished (equal step-state "COMPLETED")))
+    (list :current
+          (list (cons `((uuid . "{p80}") (build_number . 80)
+                        (state (name . ,(if finished "COMPLETED" "IN_PROGRESS"))))
+                      (list `((name . "Deploy to LIVE")
+                              (state (name . ,step-state)
+                                     ,@(when result `((result (name . ,result)))))))))
+          :recent nil)))
+
+(defun gp-test--poll-merge-build (answers)
+  "Open a merged PR's detail state and poll its merge build.
+Each fetch answers with the next of ANSWERS (nil = failed fetch).
+Returns (FETCHES . FINAL-DATA)."
+  (let* ((pr (append '((state . "MERGED") (merge_commit (hash . "m3rg3")))
+                     (car (gp-test--mock-prs))))
+         (fetches 0)
+         (gp-detail-show-pipelines t)
+         (gp-detail-pipeline-poll-interval 5))
+    (gp-test-with-queued-timers
+      (cl-letf (((symbol-function 'gp-pipeline-fetch-for-branch-async)
+                 (lambda (_fn _branch commit cb)
+                   (should (equal commit "m3rg3"))
+                   (cl-incf fetches)
+                   (funcall cb (pop answers))))
+                ((symbol-function 'gp--detail-buffer-visible-p) (lambda (_) t))
+                ((symbol-function 'gp--detail-rerender) #'ignore)
+                ((symbol-function 'gp-pipeline--spinner-ensure) #'ignore))
+        (with-temp-buffer
+          (gp-detail-mode)
+          (setq gp--pr pr)
+          (gp--detail-load-merge-pipelines (current-buffer) pr)
+          (gp-test-drain-timers 20)
+          (cons fetches gp--detail-merge-pipelines))))))
+
+(ert-deftest gp-test-merge-build-polls-until-the-deploy-finishes ()
+  "The After-merge build carries the deployments, so a running step there
+must keep refreshing on its own -- and stop once the build has finished."
+  (let ((res (gp-test--poll-merge-build
+              (list (gp-test--merge-run "IN_PROGRESS")
+                    (gp-test--merge-run "IN_PROGRESS")
+                    (gp-test--merge-run "COMPLETED" "SUCCESSFUL")
+                    (gp-test--merge-run "COMPLETED" "SUCCESSFUL")))))
+    (should (= 3 (car res)))
+    (should (equal (cdr res) (gp-test--merge-run "COMPLETED" "SUCCESSFUL")))))
+
+(ert-deftest gp-test-merge-build-poll-survives-a-failed-fetch ()
+  "A failed fetch answers nil; it must neither blank the build shown nor
+end the polling."
+  (let ((res (gp-test--poll-merge-build
+              (list (gp-test--merge-run "IN_PROGRESS")
+                    nil
+                    (gp-test--merge-run "COMPLETED" "FAILED")))))
+    (should (= 3 (car res)))
+    (should (equal (cdr res) (gp-test--merge-run "COMPLETED" "FAILED")))))
+
+(ert-deftest gp-test-merge-build-waits-for-the-run-but-not-forever ()
+  "Just after a merge the build does not exist yet: keep asking until it
+appears, but give up after `gp-detail-merge-pipeline-wait-polls'."
+  (let ((gp-detail-merge-pipeline-wait-polls 3))
+    (let ((res (gp-test--poll-merge-build
+                (list nil nil (gp-test--merge-run "COMPLETED" "SUCCESSFUL")))))
+      (should (= 3 (car res)))
+      (should (cdr res)))
+    (should (= 3 (car (gp-test--poll-merge-build nil))))))
+
 (ert-deftest gp-test-conflict-warning-offers-the-terminal-handoff ()
   "The warning carries a button to hand the conflict to the AI session."
   (let ((pr (gp-test--gh-pr))
