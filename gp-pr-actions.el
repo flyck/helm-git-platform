@@ -116,7 +116,11 @@ With CHECKOUT, also check out the source branch and add :dir and
   "Bind every keyed entry of `gp-pr-actions' in MAP.
 Keys a previous call bound and the list no longer names are cleared."
   (dolist (key gp-pr-actions--bound-keys)
-    (define-key map (kbd key) nil t))
+    ;; REMOVE (the 4th argument) only exists since Emacs 29; on 28 a nil
+    ;; binding also lets the parent keymap's binding show through.
+    (if (>= emacs-major-version 29)
+        (with-no-warnings (define-key map (kbd key) nil t))
+      (define-key map (kbd key) nil)))
   (setq gp-pr-actions--bound-keys nil)
   (dolist (action gp-pr-actions)
     (when-let* ((key (plist-get action :key)))

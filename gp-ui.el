@@ -1957,8 +1957,9 @@ from, for the confirmation prompt.  A backend that cannot answer yields
 (defun gp--merge-delete-local-branch (pr branch)
   "Delete BRANCH from PR's local checkout, if there is one.
 Never touches the remote.  Switches off BRANCH first when it is checked
-out, since git refuses to delete the current branch.  Returns a status string or nil; failures are reported, not
-signalled, since the merge has already happened."
+out, since git refuses to delete the current branch.  Returns a status
+string or nil; failures are reported, not signalled, since the merge
+has already happened."
   (let ((dir (ignore-errors (gp-local-find-checkout (gp-pr-full-name pr)))))
     (cond
      ((not (and dir branch)) nil)
